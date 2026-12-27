@@ -2,33 +2,53 @@
 
 三国杀移动版「阿超钓鱼」小游戏的自动化脚本。通过 adb 控制 MuMu 模拟器，自动完成抛竿、提竿、收线力度控制、摆杆、换饵的完整流程。
 
-## 许可
-
-**仅限个人学习研究，禁止任何商业用途。** 详见 [LICENSE](LICENSE)。
-
 程序内置使用次数限制（520 次），达到上限后需输入解锁码继续使用。
 
 ## 环境要求
 
 | 项 | 要求 |
 |---|---|
+| 桌面环境 | Windows x64，安装 Microsoft Edge WebView2 Runtime |
 | 模拟器 | MuMu Player 12 |
 | adb | `<MuMu安装目录>/nx_main/adb.exe` |
 | 设备地址 | `127.0.0.1:16384` |
 | 游戏包名 | `com.bf.sgs.hdexp`（官服）或 `com.bf.sgs.hdexp.m4399`（4399 渠道服） |
 | 分辨率 | **1600×900 横屏**（其他尺寸会拒绝运行） |
 
-Python 依赖：`opencv-python-headless`、`numpy`
-
 ## 使用
 
-双击 `阿超钓鱼助手.exe`，界面里：
+双击 `阿超钓鱼助手.exe` 即可打开控制台。单文件版内置界面和识别模板，运行时无需安装 Python 或 Node.js。使用源码时，请按下方步骤运行或打包。
 
-1. 确认模拟器已打开、游戏停在钓鱼界面
-2. 设置目标轮次
-3. 点「开始」
+1. 确认模拟器已打开，保持游戏在前台的钓鱼界面。
+2. 设置目标轮次（1 到 999），点击「开始钓鱼」。
+3. 在「运行日志」查看已完成轮次、运行时间和操作次数。要提前结束时，点击「停止钓鱼」。
 
-参数分 7 页，改完点「保存参数」，下次开始即生效。
+参数分 7 页。修改后可点「保存参数」，下次开始任务时生效。启动任务和关闭窗口时也会自动保存有效改动。点击「恢复默认」会在确认后重置所有组。右上角可查看授权、使用说明和切换深浅色。
+
+`config.json` 和 `license.json` 保存在 EXE 所在目录。更新程序时保留这两个文件即可沿用原有参数和授权。请将 EXE 放在有写入权限的目录。用外部编辑器修改配置前，先关闭助手，保存配置后再启动。
+
+## 源码运行与打包
+
+以下命令在项目根目录的 PowerShell 中执行。建议使用 Python 3.12 和 Node.js 24。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+.\.venv\Scripts\python.exe app.py
+```
+
+修改前端后重新构建并打开助手。开发时也可以运行 `npm --prefix frontend run dev` 监听文件变化并自动构建。
+
+打包脚本依次执行前端构建、Python 回归测试、WebView2 桌面交互测试和 PyInstaller 打包。测试使用临时目录和模拟设备。任一步骤失败时脚本停止。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "pyinstaller>=6.16,<7"
+.\.venv\Scripts\python.exe build_exe.py
+```
+
+输出文件为项目根目录的 `阿超钓鱼助手.exe`。重新打包前请先关闭正在运行的新版助手。
 
 ## 参数说明
 
@@ -180,9 +200,11 @@ Python 依赖：`opencv-python-headless`、`numpy`
 ## 目录结构
 
 ```
-app.py              GUI（tkinter）
+app.py              桌面窗口、任务控制与本地接口（pywebview）
+build_exe.py        Windows 单文件打包
+frontend/           React、shadcn/ui、Vite、Tailwind CSS
+tests/              离线回归与桌面交互测试
 config.json         全部可调参数
-LICENSE             使用许可
 tpl/                模板图片
   cast.png          「抛竿」按钮
   start2/3.png      「开始钓鱼」按钮
@@ -190,6 +212,7 @@ tpl/                模板图片
   arrow.png         爆发箭头
   glyph/all.npy     8 个斩打字形
 tools/
+  settings.py       参数定义、校验与保存
   bot.py            主流程
   mumu.py           adb 封装
   qte.py            斩杀识别
@@ -208,4 +231,4 @@ tools/
 
 ## 免责声明
 
-仅供技术学习研究。使用本程序可能违反游戏服务条款导致账号封禁，风险自负。请遵守相关游戏的服务协议。
+**仅限个人学习研究，禁止任何商业用途。** 使用本程序可能违反游戏服务条款导致账号封禁，风险自负。请遵守相关游戏的服务协议。

@@ -1,366 +1,227 @@
-"""
-app.py — 阿超钓鱼自动化 图形界面（全参数可调版）
-
-所有调试参数分页暴露：时序 / 频率 / 补偿 / 点击坐标 / 滑动轨迹 / 力度条 / 阈值
-改完点「保存参数」写 config.json，下次「开始」即生效。
-"""
-import json
+"""阿超钓鱼助手的桌面窗口与本地 Python 接口。"""
 import os
-import queue
 import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import ttk
+from collections import deque
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "tools"))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "tools"))
 
-
-def cfg_path():
-    if getattr(sys, "frozen", False):
-        return os.path.join(os.path.dirname(sys.executable), "config.json")
-    return os.path.join(HERE, "config.json")
+import license
+from bot import FishingBot, config_path, default_config
+from settings import GROUPS, InvalidField, read_settings, validate, write_settings
 
 
-# (section, key, 中文标签, 单位, 类型)
-FIELDS = [
-    ("timing", [
-        ("cast_to_lift_ms", "抛竿→提竿", "ms", int),
-        ("lift_to_hold_ms", "提竿→长按", "ms", int),
-        ("hold_ms", "开局长按收线", "ms", int),
-        ("adjust_every_ms", "读图微调间隔", "ms", int),
-        ("cast_verify_ms", "抛竿后校验等待", "ms", int),
-        ("settle_timeout_s", "等结算超时", "s", float),
-    ]),
-    ("freq", [
-        ("swing_period_ms", "摆杆间隔(独立)", "ms", int),
-        ("reel_swipe_ms", "收线上滑间隔", "ms", int),
-        ("click_per_sec", "点击频率(主力)", "次/秒", float),
-        ("click_ms", "单次点击按住时长", "ms", int),
-        ("swing_ms", "摆杆单次滑动时长", "ms", int),
-        ("swing_dx", "摆杆左右幅度", "px", int),
-    ]),
-    ("comp", [
-        ("enabled", "启用补偿(1/0)", "", "bool"),
-        ("high_px", "偏高阈值", "px", int),
-        ("low_px", "偏低阈值", "px", int),
-        ("pause_s", "降压停手时长", "s", float),
-        ("pause_cooldown_s", "降压冷却", "s", float),
-        ("boost_cps", "增压频率(0关)", "次/秒", float),
-        ("boost_s", "增压时长", "s", float),
-    ]),
-    ("taps", [
-        ("lift", "提竿按钮", "x,y", "point"),
-        ("reel", "收线按钮", "x,y", "point"),
-        ("again", "再钓一次", "x,y", "point"),
-        ("cast_tap", "开始钓鱼(点击式)", "x,y", "point"),
-        ("bait_icon", "鱼饵大图标", "x,y", "point"),
-        ("swing_center", "摆杆盘中心", "x,y", "point"),
-    ]),
-    ("swipes", [
-        ("cast", "抛竿上滑", "x1,y1,x2,y2,ms", "swipe"),
-        ("reel", "收线上滑", "x1,y1,x2,y2,ms", "swipe"),
-    ]),
-    ("bar", [
-        ("thr_line", "阈值竖线 x", "px", int),
-        ("safe_max", "安全上限 x", "px", int),
-    ]),
-    ("thr", [
-        ("tpl", "模板匹配阈值", "", float),
-        ("panel_cream", "鱼饵面板判定", "", float),
-    ]),
-]
+def _usage():
+    data = license.load()
+    return {
+        "limit": license.LIMIT,
+        "used": data["n"],
+        "unlocked": data["u"],
+    }
 
 
-def fmt(v, typ):
-    if typ == "point":
-        return f"{v[0]},{v[1]}"
-    if typ == "swipe":
-        return ",".join(str(x) for x in v)
-    if typ == "bool":
-        return "1" if v else "0"
-    return str(v)
+class DesktopApi:
+    """公开方法直接供本地页面调用。pywebview 会在独立线程上执行每次调用。"""
 
+    def __init__(self):
+        self._path = Path(config_path())
+        self._lock = threading.RLock()
+        self._messages = deque(maxlen=600)
+        self._bot = None
+        self._phase = "idle"
+        self._started = None
+        self._elapsed = self._cycles = self._actions = 0
+        self._target = 10
+        self._usage = _usage()
+        self._warning = None
 
-def parse(text, typ):
-    s = text.strip().replace("，", ",").replace(" ", "")
-    parts = [p for p in s.split(",") if p]
-    if typ == "point":
-        if len(parts) != 2:
-            raise ValueError("需要 x,y")
-        return [int(float(parts[0])), int(float(parts[1]))]
-    if typ == "swipe":
-        if len(parts) != 5:
-            raise ValueError("需要 x1,y1,x2,y2,ms")
-        return [int(float(p)) for p in parts]
-    if not parts:
-        raise ValueError("空")
-    if typ == "bool":
-        return parts[0].lower() not in ("0", "false", "no", "off")
-    if typ is int:
-        return int(float(parts[0]))
-    return float(parts[0])
+    def _log(self, text):
+        with self._lock:
+            self._messages.append([time.strftime("%H:%M:%S"), str(text).strip()])
 
-
-class App:
-    def __init__(self, root):
-        self.root = root
-        root.title("阿超钓鱼 · 自动脚本（全参数可调）")
-        root.geometry("1000x800")
-        root.minsize(900, 660)
-
-        self.q = queue.Queue()
-        self.bot = None
-        self.thread = None
-        self.widgets = {}
-
-        top = ttk.Frame(root, padding=10)
-        top.pack(fill="x")
-        self.lbl_state = tk.Label(top, text="未启动", font=("Microsoft YaHei", 15, "bold"),
-                                  fg="#c0392b")
-        self.lbl_state.pack(side="left")
-        self.btn_start = ttk.Button(top, text="开始", width=10, command=self.start)
-        self.btn_start.pack(side="right", padx=4)
-        self.btn_stop = ttk.Button(top, text="停止", width=10, command=self.stop, state="disabled")
-        self.btn_stop.pack(side="right", padx=4)
-        ttk.Button(top, text="打开配置文件", width=13,
-                   command=self.open_cfg).pack(side="right", padx=4)
-        self.btn_lic = ttk.Button(top, text="授权", width=8, command=self.show_license)
-        self.btn_lic.pack(side="right", padx=4)
-
-        opt = ttk.Frame(root, padding=(10, 0))
-        opt.pack(fill="x")
-        ttk.Label(opt, text="目标轮次").pack(side="left")
-        self.var_cycles = tk.IntVar(value=10)
-        ttk.Spinbox(opt, from_=1, to=999, width=6,
-                    textvariable=self.var_cycles).pack(side="left", padx=(4, 16))
-        ttk.Label(opt, text="战前确认：停在钓鱼界面 · 画面 1600×900 · 游戏在前台").pack(side="left")
-
-        nb = ttk.Notebook(root)
-        nb.pack(fill="both", expand=False, padx=10, pady=(8, 4))
-        self.nb = nb
-
-        cfg = self.load_cfg()
-        # 首次运行没有配置文件 → 自动生成一份，方便用户直接改
-        if not os.path.exists(cfg_path()):
-            try:
-                with open(cfg_path(), "w", encoding="utf-8") as _f:
-                    json.dump(cfg, _f, indent=2, ensure_ascii=False)
-            except Exception:
-                pass
-        titles = {"timing": "时序", "freq": "频率", "comp": "补偿",
-                  "taps": "点击坐标", "swipes": "滑动轨迹", "bar": "力度条", "thr": "阈值"}
-        for sec, items in FIELDS:
-            page = ttk.Frame(nb, padding=10)
-            nb.add(page, text=titles.get(sec, sec))
-            for i, (key, label, unit, typ) in enumerate(items):
-                cell = ttk.Frame(page)
-                cell.grid(row=i, column=0, sticky="w", pady=3)
-                ttk.Label(cell, text=label, width=18).pack(side="left")
-                v = tk.StringVar(value=fmt(cfg.get(sec, {}).get(key, 0), typ))
-                self.widgets[(sec, key)] = v
-                ttk.Entry(cell, textvariable=v, width=22).pack(side="left")
-                if unit:
-                    ttk.Label(cell, text=unit, width=14, foreground="#888").pack(side="left")
-
-        bf = ttk.Frame(root, padding=(10, 0))
-        bf.pack(fill="x")
-        ttk.Button(bf, text="保存参数", width=12, command=self.save_cfg).pack(side="left")
-        ttk.Button(bf, text="恢复默认", width=12, command=self.reset_cfg).pack(side="left", padx=6)
-        self.lbl_cfg = ttk.Label(bf, text="", foreground="#27ae60")
-        self.lbl_cfg.pack(side="left", padx=10)
-
-        box = ttk.Frame(root, padding=(10, 4))
-        box.pack(fill="both", expand=True)
-        self.txt = tk.Text(box, font=("Consolas", 10), wrap="none", bg="#1e1e1e", fg="#d4d4d4")
-        sb = ttk.Scrollbar(box, command=self.txt.yview)
-        self.txt.configure(yscrollcommand=sb.set)
-        self.txt.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-        self.status = tk.StringVar(value="就绪")
-        bar = ttk.Frame(root)
-        bar.pack(fill="x")
-        ttk.Label(bar, textvariable=self.status, anchor="w", padding=(10, 4)).pack(side="left")
-        self.var_lic = tk.StringVar(value="")
-        ttk.Label(bar, textvariable=self.var_lic, anchor="e", padding=(10, 4),
-                  foreground="#2980b9").pack(side="right")
-        self.refresh_license()
-
-        root.after(120, self.drain)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-    # ---------- 授权 ----------
-    def refresh_license(self):
-        from license import status_text, remaining, ensure
-        ensure()
-        self.var_lic.set(status_text())
-        r = remaining()
-        if r == 0:
-            self.btn_lic.config(text="已用尽·点此解锁")
-        elif r == -1:
-            self.btn_lic.config(text="已解锁")
-        else:
-            self.btn_lic.config(text=f"授权 {r}")
-
-    def show_license(self):
-        from tkinter import simpledialog, messagebox
-        import license as lic
-        code = simpledialog.askstring(
-            "使用授权",
-            f"{lic.status_text()}\n\n输入解锁码可解除 {lic.LIMIT} 次限制：",
-            parent=self.root)
-        if not code:
-            return
-        if lic.unlock(code):
-            messagebox.showinfo("成功", "已解锁，使用次数不再受限。")
-        else:
-            messagebox.showerror("失败", "解锁码不正确。")
-        self.refresh_license()
-
-    # ---------- 配置 ----------
-    def load_cfg(self):
-        from bot import load_config
-        return load_config(cfg_path())
-
-    def collect_cfg(self):
-        from bot import default_config, apply_config
-        cfg = default_config()
-        bad = []
-        for sec, items in FIELDS:
-            for key, label, _unit, typ in items:
+    def initialize(self):
+        with self._lock:
+            license.ensure()
+            config, warning = read_settings(self._path)
+            if not self._path.exists():
                 try:
-                    cfg[sec][key] = parse(self.widgets[(sec, key)].get(), typ)
-                except Exception:
-                    bad.append(label)
-        apply_config(cfg)
-        return cfg, bad
+                    write_settings(self._path, config)
+                    self._log("已创建默认配置 config.json")
+                except OSError as exc:
+                    warning = f"配置文件创建失败，{exc}"
+            elif not warning:
+                self._log("已加载本地配置 config.json")
+            self._warning = warning
+            if warning:
+                self._log(f"! {self._warning}")
+            self._log(f"授权状态 · {license.status_text()}")
+            if self._phase == "idle":
+                self._log("准备就绪，等待开始钓鱼")
+            return {
+                "groups": GROUPS,
+                "config": config,
+                "warning": self._warning,
+                "defaults": default_config(),
+                "status": self.poll(),
+            }
 
-    def save_cfg(self, silent=False):
-        cfg, bad = self.collect_cfg()
+    def poll(self):
+        with self._lock:
+            if self._bot is not None:
+                if self._cycles != self._bot.cycles:
+                    self._usage = _usage()
+                self._cycles, self._actions = self._bot.cycles, self._bot.actions
+            elapsed = self._elapsed if self._started is None else time.monotonic() - self._started
+            messages = list(self._messages)
+            self._messages.clear()
+            return {
+                "phase": self._phase,
+                "target": self._target,
+                "cycles": self._cycles,
+                "actions": self._actions,
+                "seconds": int(elapsed),
+                "usage": self._usage,
+                "messages": messages,
+            }
+
+    def unlock(self, code):
+        with self._lock:
+            if not license.unlock(code) or not license.is_unlocked():
+                return {"error": "解锁码无效或授权文件无法写入"}
+            self._usage = _usage()
+            self._log("授权成功，已解除次数限制")
+            return {}
+
+    def open_config(self):
         try:
-            with open(cfg_path(), "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            self.lbl_cfg.config(text="保存失败")
-            self.log(f"✗ 保存失败: {e}")
-            self.log(f"  目标路径: {cfg_path()}")
-            return
-        msg = f"已保存 {time.strftime('%H:%M:%S')}"
-        if bad:
-            msg += f"（{len(bad)} 项格式有误，已用默认）"
-        self.lbl_cfg.config(text=msg)
-        if not silent:
-            self.log(msg)
-
-    def reset_cfg(self):
-        from bot import default_config
-        cfg = default_config()
-        for sec, items in FIELDS:
-            for key, _label, _unit, typ in items:
-                self.widgets[(sec, key)].set(fmt(cfg[sec][key], typ))
-        self.save_cfg()
-
-    def open_cfg(self):
-        p = cfg_path()
-        if not os.path.exists(p):
-            self.save_cfg(silent=True)
-        if not os.path.exists(p):
-            self.log(f"✗ 配置文件不存在且创建失败: {p}")
-            self.log("  请检查程序所在目录是否有写入权限")
-            return
-        # 不用 os.startfile：它依赖 .json 的文件关联，没关联就弹「找不到应用程序」
-        try:
-            subprocess.Popen(["notepad.exe", p])
-        except Exception:
+            if not self._path.exists():
+                write_settings(self._path, default_config())
             try:
-                os.startfile(p)
-            except Exception as e:
-                self.log(f"✗ 打开失败: {e}")
-                self.log(f"  文件位置: {p}")
+                subprocess.Popen(["notepad.exe", str(self._path)])
+            except OSError:
+                os.startfile(self._path)
+            return {}
+        except OSError as exc:
+            return {"error": f"打开配置失败，{exc}"}
 
-    # ---------- 日志 ----------
-    def log(self, msg):
-        self.q.put(f"{time.strftime('%H:%M:%S')} {msg}")
+    def _save(self, draft, *, explicit=False):
+        with self._lock:
+            if self._warning and not explicit:
+                return {"error": self._warning}
+            try:
+                config = validate(draft)
+                write_settings(self._path, config)
+            except InvalidField as exc:
+                return {"error": str(exc), "field": exc.field}
+            except OSError as exc:
+                return {"error": f"保存配置失败，{exc}"}
+            self._warning = None
+            if explicit:
+                self._log("参数已保存，下次启动任务时生效")
+            return {"config": config}
 
-    def drain(self):
+    def save(self, draft):
+        return self._save(draft, explicit=True)
+
+    def start(self, cycles, draft):
+        with self._lock:
+            if self._started is not None:
+                return {"error": "已有任务在运行"}
+            if type(cycles) is not int or not 1 <= cycles <= 999:
+                return {"error": "目标轮次应为 1 到 999 之间的整数"}
+            self._usage = _usage()
+            if not license.allowed():
+                return {"error": "使用次数已用尽，请在右上角输入解锁码。"}
+            result = self._save(draft)
+            if "error" in result:
+                return result
+            self._target = cycles
+            self._cycles = self._actions = 0
+            self._started = time.monotonic()
+            self._phase = "connecting"
+            self._log(f"开始任务，目标 {cycles} 轮，正在连接模拟器…")
+            threading.Thread(target=self._work, args=(result["config"],), daemon=True).start()
+            return result
+
+    def _work(self, config):
+        final = "stopped"
         try:
-            while True:
-                line = self.q.get_nowait()
-                self.txt.insert("end", line + "\n")
-                self.txt.see("end")
-        except queue.Empty:
-            pass
-        if self.thread and not self.thread.is_alive():
-            self.thread = None
-            self.refresh_license()
-            self.btn_start.config(state="normal")
-            self.btn_stop.config(state="disabled")
-            self.lbl_state.config(text="已停止", fg="#7f8c8d")
-        elif self.thread:
-            self.lbl_state.config(text="运行中…", fg="#27ae60")
-        self.root.after(120, self.drain)
-
-    # ---------- 控制 ----------
-    def start(self):
-        if self.thread:
-            return
-        from license import allowed, status_text
-        if not allowed():
-            self.log("✗ 使用次数已达上限，请点右上「授权」输入解锁码")
-            self.refresh_license()
-            return
-        self.txt.delete("1.0", "end")
-        cycles = max(1, int(self.var_cycles.get()))
-        cfg, bad = self.collect_cfg()
-        if bad:
-            self.log(f"[!] 参数格式有误，已用默认值：{'、'.join(bad)}")
-        self.save_cfg(silent=True)
-        self.thread = threading.Thread(target=self.work, args=(cycles, cfg), daemon=True)
-        self.thread.start()
-        self.btn_start.config(state="disabled")
-        self.btn_stop.config(state="normal")
-
-    def work(self, cycles, cfg):
-        try:
-            from bot import FishingBot
-            bot = FishingBot(logger=self.log, config=cfg)
-            self.bot = bot
-            img = bot.m.shot()
-            fw, fh = img.shape[1], img.shape[0]
-            self.log(f"设备 {bot.m.serial}  画面 {fw}x{fh}")
-            if (fw, fh) != (1600, 900):
-                self.log("[!] 画面不是 1600x900，脚本会立即停止")
-                return
-            bot.run(max_cycles=cycles)
-        except Exception as e:
-            self.log(f"✗ 出错: {type(e).__name__}: {e}")
+            bot = FishingBot(logger=self._log, config=config)
+            with self._lock:
+                if self._phase == "stopping":
+                    bot.stop()
+                    return
+                self._bot = bot
+            height, width = bot.m.shot().shape[:2]
+            self._log(f"设备 {bot.m.serial} · 画面 {width} × {height}")
+            if (width, height) != (1600, 900):
+                raise ValueError("请先将模拟器分辨率设为 1600 × 900")
+            with self._lock:
+                if self._phase == "stopping":
+                    return
+                self._phase = "running"
+            bot.run(max_cycles=self._target)
+            if bot.cycles >= self._target:
+                final = "completed"
+        except Exception as exc:
+            final = "error"
+            self._log(f"✗ {exc}")
         finally:
-            self.bot = None
+            with self._lock:
+                if self._bot is not None:
+                    self._cycles, self._actions = self._bot.cycles, self._bot.actions
+                    self._bot = None
+                self._usage = _usage()
+                self._phase = "stopped" if self._phase == "stopping" else final
+                self._elapsed = time.monotonic() - self._started
+                self._started = None
 
     def stop(self):
-        if self.bot:
-            self.bot.stop()          # 内部会置 running=False 并停掉后台视觉线程
-            self.log("■ 收到停止指令…")
+        with self._lock:
+            if self._started is not None and self._phase != "stopping":
+                self._phase = "stopping"
+                self._log("收到停止指令，正在结束任务…")
+                if self._bot is not None:
+                    self._bot.stop()
+        return {}
 
-    def on_close(self):
-        # 关窗口时自动保存，避免用户改完忘记点「保存参数」
-        try:
-            self.save_cfg(silent=True)
-        except Exception:
-            pass
-        self.stop()
-        time.sleep(0.2)
-        self.root.destroy()
+
+def main():
+    import webview
+
+    page = HERE / "frontend" / "dist" / "index.html"
+    if not page.exists():
+        raise SystemExit("请先在 frontend 目录执行 npm ci 和 npm run build")
+    api = DesktopApi()
+    width, height = 1140, 828
+    if sys.platform == "win32":
+        primary = next((s for s in webview.screens if s.x == s.y == 0), None)
+        if primary and primary.frame:
+            width = max(760, min(width, primary.frame.Width - 24))
+            height = max(600, min(height, primary.frame.Height - 24))
+    window = webview.create_window(
+        "阿超钓鱼助手", html=page.read_text(encoding="utf-8"), js_api=api,
+        width=width, height=height, min_size=(760, 600), text_select=True,
+        background_color="#f5f7f7",
+    )
+
+    def on_closing():
+        api.stop()
+        draft = window.state.get("draft")
+        if draft is not None:
+            api._save(draft)
+
+    window.events.closing += on_closing
+    icon = HERE / "frontend" / "app.ico"
+    webview.start(
+        gui="edgechromium" if sys.platform == "win32" else None,
+        icon=str(icon) if icon.exists() else None,
+    )
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    try:
-        root.tk.call("tk", "scaling", 1.15)
-    except Exception:
-        pass
-    App(root)
-    root.mainloop()
+    main()

@@ -6,6 +6,12 @@ license.json
 __pycache__/
 *.py[cod]
 *.egg-info/
+.venv/
+
+# 桌面界面
+node_modules/
+*.tsbuildinfo
+/*.exe
 
 # 打包产物
 build/
