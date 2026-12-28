@@ -11,8 +11,10 @@ import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
+import psutil
 
 # MuMu 12 常见 adb 路径（按顺序探测）
 _ADB_CANDIDATES = [
@@ -27,6 +29,12 @@ _ADB_PORTS = [16384, 16416, 16385, 7555]
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+# 只查询模拟器自身的进程，优先使用主窗口对应的安装目录。
+_MUMU_PROCESSES = (
+    "mumunxmain.exe", "mumunxdevice.exe", "mumuplayer.exe", "nemuplayer.exe",
+    "nemushell.exe", "mumumanager.exe", "mumunxservice.exe", "mumuremotebackend.exe",
+)
+
 
 def tpl_root() -> str:
     """模板根目录：打包后取 _MEIPASS/tpl，源码运行取 项目根/tpl"""
@@ -39,36 +47,68 @@ class AdbError(RuntimeError):
     pass
 
 
-def find_adb() -> str:
-    env = os.environ.get("MUMU_ADB")
-    if env and os.path.isfile(env):
-        return env
-    for p in _ADB_CANDIDATES:
-        if os.path.isfile(p):
-            return p
-    # 兜底：从 MuMu 进程路径反推
+def _running_mumu():
+    """取正在运行的 MuMu 程序路径。进程退出或无权限时继续检查其他进程。"""
+    matches = []
     try:
-        out = subprocess.run(
-            ["wmic", "process", "where", "name='MuMuNxMain.exe'", "get", "ExecutablePath"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
-        ).stdout
-        for line in out.splitlines():
-            line = line.strip()
-            if line.lower().endswith(".exe"):
-                root = os.path.dirname(os.path.dirname(line))  # nx_main -> 安装根
-                for sub in ("nx_main", r"nx_device\12.0\shell", r"nx_device\15.0\shell"):
-                    cand = os.path.join(root, sub, "adb.exe")
-                    if os.path.isfile(cand):
-                        return cand
-    except Exception:
+        for process in psutil.process_iter(["name"]):
+            name = (process.info["name"] or "").lower()
+            if name not in _MUMU_PROCESSES:
+                continue
+            try:
+                exe = process.exe()
+            except (psutil.Error, OSError):
+                continue
+            if exe and Path(exe).name.lower() == name:
+                matches.append((_MUMU_PROCESSES.index(name), Path(exe)))
+    except (psutil.Error, OSError):
         pass
-    raise AdbError("找不到 adb.exe，请设置环境变量 MUMU_ADB 指向 MuMu 的 adb.exe")
+    for _, exe in sorted(matches):
+        yield exe
+
+
+def _installed_adbs(executable):
+    directory = executable.parent
+    root = directory
+    if directory.name.lower() in ("nx_main", "shell"):
+        root = directory.parent
+        if root.parent.name.lower() == "nx_device":
+            root = root.parent.parent
+    yield directory / "adb.exe"
+    yield root / "nx_main" / "adb.exe"
+    yield root / "shell" / "adb.exe"
+    yield from (root / "nx_device").glob("*/shell/adb.exe")
+
+
+def _adb_candidates(cached):
+    yield os.environ.get("MUMU_ADB")
+    yield cached
+    for executable in _running_mumu():
+        yield from _installed_adbs(executable)
+    yield from _ADB_CANDIDATES
+
+
+def find_adb(cached=None) -> str:
+    """已配置且存在的路径优先。失效时从运行中的 MuMu 定位，不依赖 WMIC。"""
+    seen = set()
+    for candidate in _adb_candidates(cached):
+        if not candidate:
+            continue
+        path = Path(os.path.expandvars(str(candidate).strip().strip('"')))
+        if not path.is_absolute() or path.name.lower() != "adb.exe" or path in seen:
+            continue
+        seen.add(path)
+        try:
+            if path.is_file():
+                return str(path)
+        except (OSError, ValueError):
+            continue
+    raise AdbError("未找到 MuMu 的 adb.exe。请先启动 MuMu 模拟器，再点击「开始钓鱼」自动检测。")
 
 
 class MuMu:
     def __init__(self, serial: str = None, adb_path: str = None):
-        self.adb = adb_path or find_adb()
+        self.adb = find_adb(adb_path)
         self.serial = None
         self.serial = serial or self._connect()
         self.width, self.height = self.screen_size()

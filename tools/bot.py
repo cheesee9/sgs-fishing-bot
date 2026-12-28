@@ -31,7 +31,6 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mumu import MuMu, AdbError, tpl_root
-import license
 
 
 # ---------- 配置加载（exe 同目录 config.json，用户可编辑） ----------
@@ -248,6 +247,8 @@ PAUSE_COOLDOWN = 3.0     # 降压：两次暂停最小间隔
 BOOST_CPS = 4.2          # 增压：条偏低时启用的点击频率，<=0 关闭增压
 BOOST_S = 1.0            # 增压：单次持续秒数，仍偏低会自动续期
 MAX_REEL_FRAME_AGE = 1.0  # 超过一秒的截图不用于力度补偿
+HOLD_PX_PER_SEC = 220    # 按住收线的实测增速
+DECAY_PX_PER_SEC = 123   # 松手等待的实测衰减
 SWIPE_ENABLED = True     # 上滑保留：固定时序项
 TARGET_FILL = 1002       # 参考：小格中间
 
@@ -295,28 +296,36 @@ def should_pause(fill, high=None, low=None):
     return lo < fill and fill >= hi
 
 
-def recovery_hold_ms(fill, *, follow_up=False, age=0.0):
+def recovery_hold_ms(fill, *, follow_up=False, age=0.0, stalled=False):
     """第一次按低压程度分档，后续只用松开后的新读数估算下一段时长。"""
+    ceiling = min(LOW_FILL + 30, HIGH_FILL - 55, SAFE_MAX - 95)
     if follow_up:
-        # 复测期间不点按或上滑。只补偿采样 0.2 秒以后的部分衰减，最多计入 30px。
-        ceiling = min(LOW_FILL + 30, HIGH_FILL - 55, SAFE_MAX - 95)
+        # 复测期间不点按或上滑。通常只计入 0.2 秒以后的部分衰减。
         if fill >= ceiling - 40:
             return 0
         loss = min(30, max(0, int(age * 100) - 20))
-        # 按常规增速 220px/s 估算。即使前一次完全没涨，也保留降压线前的余量。
-        duration = (ceiling - fill + loss) * 1000 // 220
-        # 向下取整到 50ms，低于 200ms 时回到点击，避免短按被识别为 tap。
-        return min(900, duration // 50 * 50) if duration >= 200 else 0
+        if stalled:
+            # 连续两次慢复测都没有明显回升，最多再补 20px 的等待损失。
+            loss = min(50, int(age * 100))
+        target = min(ceiling + loss, HIGH_FILL - 10, SAFE_MAX - 45)
+        duration = (target - fill) * 1000 // HOLD_PX_PER_SEC
+        duration = min(900, duration // 50 * 50)
+        # 已接近下界且这一小段抵不过再等一帧的衰减，直接恢复增压点击。
+        if fill > LOW_FILL - 60 and duration * HOLD_PX_PER_SEC / 1000 <= age * DECAY_PX_PER_SEC:
+            return 0
+        return duration if duration >= 200 else 0
 
     margin = min(LOW_FILL - 60, HIGH_FILL - 150, SAFE_MAX - 150) - fill
-    # 实测长按约 +220px/s，预留按键延迟和读图误差，不一次补到目标值。
+    if margin < 0:
+        return 0
     if margin >= 180:
         return 900
-    if margin >= 90:
+    # 600ms 再预留一个 MOVE 周期（100ms）仍低于目标下界和保护线时，
+    # 直接用中档，避免 350ms 的涨幅全被读图等待抵消。
+    projected = fill + (600 + 100) * HOLD_PX_PER_SEC / 1000
+    if margin >= 90 or projected < min(LOW_FILL, ceiling):
         return 600
-    if margin >= 0:
-        return 350
-    return 0
+    return 350
 
 
 def find_use_button(img):
@@ -453,7 +462,7 @@ class FishingBot:
     def __init__(self, logger=print, dry=False, timing=None, config=None):
         cfg_in = config if config else load_config()
         apply_config(cfg_in)
-        self.m = MuMu()
+        self.m = MuMu(adb_path=cfg_in.get("adb_path"))
         self.log = logger
         self.dry = dry
         self.t = dict(DEFAULT_TIMING)
@@ -675,26 +684,23 @@ class FishingBot:
                 self.log(f"  ! 未确认战斗：未读到力度条，「收线」最高相似度 "
                          f"{best_reel_score:.2f} → 跳过收线，等结算")
             return self.wait_settle(t0)
-        # 开局收线：边按边读图，到"竖线稍微过一点"就停。
-        # 固定时长不可靠（2200ms 可能到 920 也可能到 1090），
-        # 而点击/长按在鱼挣扎期加力会被抵消（实测 14 次点击条反掉 222px），
-        # 所以只能小段长按 + 读图反馈，一段一段往上顶。
+        # 开局按配置长按一次，落点截图也作为维持阶段的第一帧。
         target_start = THR_LINE + START_OVER
         self.log(f"  ⟳ 长按收线 {t['hold_ms']}ms 一次到位（当前条 {fill0}）")
         self.hold(t["hold_ms"])
-        # 截图本身要 179ms，这期间条按 112px/s 掉了约 20px，
-        # 读到的数永远比峰值低 —— 必须加回来，否则会误判"没到目标"然后越调越长
-        raw = bar_state(self.shot())
+        captured_at = time.perf_counter()
+        img = self.shot()
+        raw = bar_state(img)
+        # 峰值估计只用于日志，补偿使用原始读数和实际截图时间。
         fill0 = raw + SHOT_DELAY_LOSS if raw is not None else None
         if fill0 is not None:
             self.log(f"  · 开局落点 {fill0}（读数 {raw}+延迟补偿{SHOT_DELAY_LOSS}，目标 {target_start}）")
 
-        over = fill0 is not None and fill0 >= SAFE_MAX - 5
-        if not over and fill0 is not None:
+        if fill0 is not None and fill0 < SAFE_MAX - 5:
             self.log(f"  · 进入维持，条{fill0}")
 
         # --- 4. 缓慢点击 + 定时微调 ---
-        self.reel_phase(over=over)
+        self.reel_phase(initial_frame=(raw, img, captured_at))
 
         # --- 5. 等结算 ---
         return self.wait_settle(t0)
@@ -780,7 +786,7 @@ class FishingBot:
             return
         self.m.swipe(cx, cy, cx + dx, cy, SWING_MS)
 
-    def reel_phase(self, over=False):
+    def reel_phase(self, initial_frame=None):
         """收线阶段。
 
         力度条是确定性系统：点击 +a、长按 +b/s、衰减 -c/s，全是固定值。
@@ -793,9 +799,10 @@ class FishingBot:
             降压：条 >= high_px 且 > low_px → 停手 PAUSE_S 秒压回去
             增压：条 <  low_px            → 点击频率切到 BOOST_CPS，持续 BOOST_S 秒
                   期间若仍偏低会自动续期，条回到 low_px 即恢复主力频率
-            恢复：连续偏低，或明显低压且看见收线按钮时，分段长按并立即复测。
+            恢复：明显低压、快速下跌或持续偏低时，分段长按并立即复测。
         """
         vision = VisionWorker(self, self.t["adjust_every_ms"])
+        vision.latest = initial_frame
         self._vision = vision
         try:
             vision.start()
@@ -817,6 +824,7 @@ class FishingBot:
         clicks = swings = adj_n = swipes = 0
         pause_until = last_pause = boost_until = 0.0
         low_reads = 0
+        previous_fill = None
         last_ts = recovery_check_until = 0.0
         pending_recovery = None
         watch_next = False
@@ -831,6 +839,7 @@ class FishingBot:
                 fill, img, captured_at = v
                 if last_ts and captured_at - last_ts > max_sample_gap:
                     low_reads = 0
+                    previous_fill = None
                     watch_next = False
                     if captured_at - last_ts > max(2.0, 3 * adj_gap):
                         self.log(f"    ! 两次读图间隔 {captured_at - last_ts:.1f}s，当前条 {fill}")
@@ -844,6 +853,7 @@ class FishingBot:
                 # 斩杀期间不补压，丢掉点按期间的截图，避免醒来后补一波动作。
                 if self._try_qte(img):
                     low_reads = 0
+                    previous_fill = None
                     boost_until = 0.0
                     pending_recovery = None
                     recovery_check_until = 0.0
@@ -858,6 +868,7 @@ class FishingBot:
                 age = now - captured_at
                 if age > MAX_REEL_FRAME_AGE or fill is None:
                     low_reads = 0
+                    previous_fill = None
                     boost_until = 0.0
                     pending_recovery = None
                     watch_next = False
@@ -867,14 +878,18 @@ class FishingBot:
                         next_warning = now + 3.0
                     continue
 
-                self._last_fill = fill
+                drop = previous_fill - fill if previous_fill is not None else 0
+                previous_fill = self._last_fill = fill
                 # last_ts 已排除松开前的图。刚恢复后再观察一帧，防止马上回落。
                 recheck = pending_recovery is not None and now <= recovery_check_until
                 follow_up = recheck or watch_next
                 watch_next = recheck and fill < min(HIGH_FILL, SAFE_MAX)
                 recovery_check_until = 0.0
+                slow_gain = stalled = False
                 if pending_recovery is not None:
-                    before, pressed_at, released_at = pending_recovery
+                    before, pressed_at, released_at, previous_slow_gain = pending_recovery
+                    slow_gain = recheck and age >= .4 and fill - before <= 10
+                    stalled = slow_gain and previous_slow_gain
                     self.log(f"    · 长按复测 条{before} → {fill}（{fill - before:+d}px，"
                              f"按键耗时 {released_at - pressed_at:.2f}s，松开后 {now - released_at:.2f}s）")
                     pending_recovery = None
@@ -883,21 +898,30 @@ class FishingBot:
                 if low_boost:
                     low_reads += 1
                     # 只有刚松开时的截图能确保期间没有点击，后续帧不额外补衰减。
-                    hold_ms = recovery_hold_ms(fill, follow_up=follow_up, age=age if recheck else 0.0)
+                    hold_ms = recovery_hold_ms(fill, follow_up=follow_up,
+                                               age=age if recheck else 0.0, stalled=stalled)
+                    action = "复测续压" if follow_up else "低压恢复"
+                    if stalled:
+                        action = "持续低压补偿"
+                    # 一帧下降 30px，或连续三帧低压还没回升时，点击可能已经跟不上。
+                    # 常规动作仍可能在生效，提前介入只用短段，不额外补读图衰减。
+                    if not follow_up and not hold_ms and (drop >= 30 or (low_reads >= 3 and drop >= 0)):
+                        hold_ms = min(350, recovery_hold_ms(fill, follow_up=True))
+                        action = "提前补压"
                     if hold_ms and now >= pause_until:
-                        # 卡顿时两帧可能相隔很久。同帧的收线按钮也能独立确认战斗画面。
-                        confirmed = low_reads >= 2 or self.reel_button_score(img) >= TPL_THR
+                        # 按前已确认低压，松开后一秒内的有效新图就是第二次确认。
+                        confirmed = recheck or low_reads >= 2 or self.reel_button_score(img) >= TPL_THR
                         pressed_at = time.perf_counter()
                         age = pressed_at - captured_at
                         if confirmed and self.running and pressed_at < end and age <= MAX_REEL_FRAME_AGE:
-                            action = "复测续压" if follow_up else "低压恢复"
                             self.log(f"    · {action} 条{fill} → 长按 {hold_ms}ms（截图距今 {age:.2f}s）")
                             self.hold(hold_ms)
                             now = last_ts = time.perf_counter()
-                            pending_recovery = (fill, pressed_at, now)
+                            pending_recovery = (fill, pressed_at, now, slow_gain)
                             watch_next = False
                             vision.request_frame()
                             low_reads = 0
+                            previous_fill = None
                             boost_until = 0.0
                             # 趁复测截图期间摆杆。暂缓叠加点击和上滑，读图卡住时恢复基础操作。
                             recovery_check_until = now + MAX_REEL_FRAME_AGE
@@ -907,6 +931,9 @@ class FishingBot:
                         if not confirmed and now >= next_warning:
                             self.log(f"    · 低压条{fill}，未匹配收线按钮，等下一帧确认")
                             next_warning = now + 3.0
+                    if recheck:
+                        # 复测结束即恢复增压，不再空等下一个点击周期。
+                        next_click = min(next_click, now)
                     if now >= boost_until:
                         self.log(f"    · 增压 条{fill} → 目标点击 {BOOST_CPS:.2f}/s"
                                  f"  持续 {BOOST_S:.1f}s（仍偏低会续期）")
@@ -977,9 +1004,6 @@ class FishingBot:
         t0 = time.time()
         self.log("启动 %s  时序 %s" % (self.m.serial,
                  " ".join(f"{k}={v}" for k, v in self.t.items())))
-        self.log(f"授权: {license.status_text()}")
-        if not license.allowed():
-            raise StopBot(f"使用次数已达上限 {license.LIMIT} 次，需要解锁")
         try:
             # 启动对齐：确保停在待机（不是结算页）
             img = self.shot()
@@ -1000,13 +1024,8 @@ class FishingBot:
                 got = self.one_cycle()
                 if got:
                     self.cycles += 1
-                    used_n = license.add(1)
-                    if not license.is_unlocked() and used_n >= license.LIMIT:
-                        self.log(f"  ! 使用次数已达上限 {license.LIMIT} 次")
-                        raise StopBot("使用次数已达上限，需要解锁")
                     if self._battle_t0 is None or self._last_fill is None:
-                        self.log(f"  [{self.cycles}/{self.max_cycles}] 已结算，本轮收线数据不足，"
-                                 f"结果未确认  {license.status_text()}")
+                        self.log(f"  [{self.cycles}/{self.max_cycles}] 已结算，本轮收线数据不足，结果未确认")
                     else:
                         dur = time.perf_counter() - self._battle_t0
                         last_f = self._last_fill
@@ -1016,7 +1035,7 @@ class FishingBot:
                                      f"（战斗 {dur:.1f}s，结束前条 {last_f}）")
                         else:
                             self.log(f"  [{self.cycles}/{self.max_cycles}] ★ 钓到鱼"
-                                     f"（战斗 {dur:.1f}s，结束前条 {last_f}）  {license.status_text()}")
+                                     f"（战斗 {dur:.1f}s，结束前条 {last_f}）")
                 else:
                     self.log("  [--] 本轮失败")
                 # 回到待机：点「再钓一次」

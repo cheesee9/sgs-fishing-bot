@@ -23,7 +23,6 @@ function App({ initial }: { initial: InitialData }) {
     const [notice, setNotice] = useState<Notice | undefined>(
         initial.warning ? { text: initial.warning, error: true } : undefined,
     )
-    const [dialog, setDialog] = useState<"license" | "help" | null>(null)
     const [dark, setDark] = useState(false)
 
     useEffect(() => {
@@ -98,14 +97,6 @@ function App({ initial }: { initial: InitialData }) {
         [refresh],
     )
 
-    function start() {
-        if (!status.usage.unlocked && status.usage.used >= status.usage.limit) {
-            setDialog("license")
-            return
-        }
-        void run(() => desktop().start(Number(cycles), config))
-    }
-
     const save = useCallback(() => run(() => desktop().save(config), "已保存全部参数"), [run, config])
     const reset = useCallback(
         () => run(() => desktop().save(initial.defaults), "已恢复默认参数"),
@@ -115,18 +106,7 @@ function App({ initial }: { initial: InitialData }) {
 
     return (
         <TooltipProvider delayDuration={300}>
-            <Header
-                dark={dark}
-                onTheme={() => setDark(!dark)}
-                usage={status.usage}
-                dialog={dialog}
-                onDialog={setDialog}
-                onUnlock={() => {
-                    setDialog(null)
-                    setNotice({ text: "已解锁，使用次数不再受限" })
-                    void refresh()
-                }}
-            />
+            <Header dark={dark} onTheme={() => setDark(!dark)} adbPath={status.adbPath} />
             <main className="page-width">
                 <Controls
                     dark={dark}
@@ -134,7 +114,7 @@ function App({ initial }: { initial: InitialData }) {
                     cycles={cycles}
                     onCycles={setCycles}
                     pending={pending}
-                    onStart={start}
+                    onStart={() => run(() => desktop().start(Number(cycles), config))}
                     onStop={() => run(() => desktop().stop())}
                 />
                 <div className="workspace">

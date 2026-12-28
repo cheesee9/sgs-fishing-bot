@@ -1,7 +1,7 @@
 """
 qte.py — 读取顶部 QTE 提示条序列，并映射到对应按键坐标
 
-【定位方式】圆钮只出现在同一水平行。定位走两条并行路径，取置信高的一条：
+【定位方式】圆钮只出现在同一水平行。两条路径先核对序列是否完整，再比较置信：
   1) 霍夫圆 → 按行聚类 → 等间距链（真实检出圆心，擅长圆心有偏移的特效帧）
   2) 直接扫那一行：中心 800 + 间距 85~135 + 字数 4~8 的网格（不受假圆影响）
 按键坐标 PAD_PT 全部沿用原值，一个都没改。
@@ -110,11 +110,14 @@ def _glyphs(patch):
         _, m = cv2.threshold(v, 0, 255, flag)
         masks.append(m)
     # 按本块亮度分布取阈值：圆钮变色/整帧变暗时仍然能分出笔画
-    p25, p50, p75 = np.percentile(v, [25, 50, 75])
+    p25, p50, p75, p95 = np.percentile(v, [25, 50, 75, 95])
     for t in (float((p25 + p75) / 2), float(p50), float(p75)):
         for flag in (cv2.THRESH_BINARY, cv2.THRESH_BINARY_INV):
             _, m = cv2.threshold(v, t, 255, flag)
             masks.append(m)
+    # “火”的笔画只占约两成。画面偏亮时，分开明亮笔画和稍暗的圆框再取包围盒。
+    _, strokes = cv2.threshold(v, float((p75 + p95) / 2), 255, cv2.THRESH_BINARY)
+    masks.append(strokes)
     # 原有固定阈值视角，保留亮色/暗色地图的既有行为
     for t in (90, 120, 150):
         for flag in (cv2.THRESH_BINARY, cv2.THRESH_BINARY_INV):
@@ -122,17 +125,23 @@ def _glyphs(patch):
             masks.append(m)
     out = []
     for m in masks:
-        f = (m > 0).mean()
-        if f > 0.80 or f < 0.04:      # 整块全白/全黑不是字，扔掉
+        pixels = cv2.countNonZero(m)
+        if pixels < max(50, m.size * 0.04) or pixels > m.size * 0.80:
             continue
-        ys, xs = np.where(m > 0)
-        if len(ys) < 50:
+        x, y, w, h = cv2.boundingRect(m)
+        if w < 8 or h < 8:
             continue
-        g = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-        if g.shape[0] < 8 or g.shape[1] < 8:
-            continue
+        g = m[y:y + h, x:x + w]
         out.append(cv2.resize(g, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0)
     return out
+
+
+def _normalized_glyphs(images):
+    """每个 32×32 字形去均值并归一化。纯色候选没有笔画，相关分按零处理。"""
+    rows = np.array(images, dtype=np.float32, copy=True).reshape(len(images), -1)
+    rows -= rows.mean(axis=1, keepdims=True)
+    rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-6)
+    return rows
 
 
 def _single_vec(frame, cx, cy):
@@ -141,14 +150,9 @@ def _single_vec(frame, cx, cy):
     gs = _glyphs(patch)
     if not gs:
         return None
-    tpls = _templates()
-    out = np.full(8, -1.0, np.float32)
-    for g in gs:
-        for i in range(8):
-            r = float(cv2.matchTemplate(g, tpls[i], cv2.TM_CCOEFF_NORMED).max())
-            if r > out[i]:
-                out[i] = r
-    return out
+    # 候选与模板同尺寸，TM_CCOEFF_NORMED 只有一个位置，批量求点积即可。
+    scores = _normalized_glyphs(gs) @ _normalized_glyphs(_templates()).T
+    return scores.max(axis=0)
 
 
 def _score_vec(frame, cx, cy):
@@ -303,13 +307,14 @@ def _fit_chains(circles):
     return [list(c) for c in out]
 
 
-def button_groups(frame, debug=False):
+def button_groups(frame, debug=False, *, circles=None):
     """返回字形质量最高的一条圆钮网格 [[...]] 或 []（保留旧接口形状）。
 
     放宽霍夫参数后背景 UI 圆也会被检出，甚至排成一行。按「圆最多」挑行
     会选错；这里对每条候选行都试一次字形匹配，谁真的有字就选谁。
     """
-    circles = _all_circles(frame, debug)
+    if circles is None:
+        circles = _all_circles(frame, debug)
     if not circles:
         return []
     cache = {}
@@ -370,7 +375,7 @@ def _verify_geom(frame, xs):
     return len(xs) + 0.1 * mean_s, vecs
 
 
-def _scan_grid(frame):
+def _scan_grid(frame, circles):
     """直接读那一行：中心 800 + 等间距 + 4~8 字，不依赖霍夫检出几个圆。
 
     几何 (d, n) 在同一轮 QTE 内是固定的，首帧定下来后缓存复用；
@@ -391,7 +396,7 @@ def _scan_grid(frame):
     combos = [(d, n) for d in (90, 100, 110, 120, 130)
               for n in range(GRID_MIN_N, GRID_MAX_N + 1)]
     energy = _row_energy(frame)
-    cx_all = [c[0] for c in _all_circles(frame)]
+    cx_all = [c[0] for c in circles]
     ranked = []
     for d, n in combos:
         xs = _grid_xs(d, n)
@@ -468,26 +473,48 @@ def bar_present():
     return _BAR_SEEN
 
 
+def _grid_extends_chain(grid, chain, circles):
+    """短链若只是网格中的连续一段，检查两端多出来的按键是否确实存在。"""
+    centers, scores = grid
+    part, part_scores = chain
+    extra = len(centers) - len(part)
+    if extra <= 0 or any(_from_vec(v)[2] < MIN_CONF for v in scores):
+        return False
+
+    def aligned(a, b):
+        return abs(a[0] - b[0]) <= NMS_XY and abs(a[1] - b[1]) <= ROW_Y_TOL
+
+    for start in range(extra + 1):
+        if all(aligned(pos, centers[start + i])
+               and part_scores[i].argmax() == scores[start + i].argmax()
+               for i, pos in enumerate(part)):
+            ends = centers[:start] + centers[start + len(part):]
+            return all(any(aligned(pos, c) for c in circles) for pos in ends)
+    return False
+
+
 def read_sequence(frame, debug=False):
     """返回 (seq, conf)。conf = 各位 margin 的最小值，seq 为空表示这帧没读到。
 
     路径 1：霍夫圆 → 按行聚类 → 等间距链（用真实检出圆心）。
     路径 2：直接扫那一行（中心 800 + 间距 + 4~8 字网格）。
-    两条路径都比「单帧最低 margin」，取更可信的一条再做跨帧投票。
-    两条都按网格位数输出完整序列，不再按分数切断。
+    网格确认短链两端还有按键时保留完整网格，否则比较最低 margin 后再跨帧投票。
     """
     global _BAR_SEEN
     candidates = []
     # 路径 1：霍夫圆 + 等间距链（擅长圆心有偏移、特效帧）
-    groups = button_groups(frame, debug=debug)
+    circles = _all_circles(frame, debug)
+    groups = button_groups(frame, debug=debug, circles=circles)
     if groups:
         centers = groups[0]
         vecs = [_score_vec(frame, cx, cy) for cx, cy, _r in centers]
         if all(v is not None for v in vecs):
             candidates.append((centers, vecs))
-    # 路径 2：直接扫那一行（不受假圆影响，字数 4~8 都准）
-    got = _scan_grid(frame)
+    # 路径 2：扫描整行。全部按键都能确认时，不能因中间一段更清晰就截掉两端。
+    got = _scan_grid(frame, circles)
     if got:
+        if candidates and _grid_extends_chain(got, candidates[0], circles):
+            candidates.clear()
         candidates.append(got)
     if not candidates:
         _HIST.clear()

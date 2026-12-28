@@ -145,10 +145,14 @@ def read_settings(path: Path):
             warnings.append(str(exc).split("，")[0])
     if warnings:
         return config, f"以下参数无效，已显示默认值，请确认后保存。{'、'.join(warnings)}"
+    if isinstance(data.get("adb_path"), str):
+        config["adb_path"] = data["adb_path"]
     return config, None
 
 
-def write_settings(path: Path, config):
+def write_settings(path: Path, config, adb_path=None):
+    if adb_path:
+        config = {**config, "adb_path": adb_path}
     # 同目录原子替换，写入中途失败时保留旧配置。
     temp = None
     try:
@@ -159,3 +163,11 @@ def write_settings(path: Path, config):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+def remember_adb(path: Path, adb_path):
+    """首次定位或安装位置变更时只更新路径，保留已有参数和额外字段。"""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("配置文件格式错误")
+    write_settings(path, data, adb_path)

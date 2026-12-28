@@ -1,6 +1,4 @@
-import { useState } from "react"
 import {
-    ChevronRight,
     CircleHelp,
     FishSymbol,
     LoaderCircle,
@@ -9,7 +7,6 @@ import {
     Moon,
     Play,
     Plus,
-    ShieldCheck,
     Square,
     Sun,
 } from "lucide-react"
@@ -21,68 +18,20 @@ import {
     DialogDescription,
     DialogHeader,
     DialogTitle,
+    DialogTrigger,
 } from "@/components/ui/dialog"
-import { desktop, phases, type Status, type Usage } from "./bridge"
+import { phases, type Status } from "./bridge"
 import { Lake } from "./Lake"
-
-type DialogName = "help" | "license" | null
-
-function LicenseForm({ usage, onSuccess }: { usage: Usage; onSuccess: () => void }) {
-    const [code, setCode] = useState("")
-    const [error, setError] = useState("")
-    const [checking, setChecking] = useState(false)
-    if (usage.unlocked) return null
-    return (
-        <form
-            className="grid gap-3"
-            onSubmit={async (event) => {
-                event.preventDefault()
-                setChecking(true)
-                try {
-                    const result = await desktop().unlock(code.trim())
-                    if (result.error) setError(result.error)
-                    else onSuccess()
-                } catch {
-                    setError("授权检查失败，请重试")
-                } finally {
-                    setChecking(false)
-                }
-            }}
-        >
-            <Input
-                aria-label="解锁码"
-                placeholder="输入解锁码"
-                type="password"
-                autoComplete="off"
-                value={code}
-                onChange={(event) => setCode(event.target.value)}
-            />
-            {error && (
-                <p className="text-sm text-destructive" role="alert">
-                    {error}
-                </p>
-            )}
-            <Button disabled={!code.trim() || checking}>确认解锁</Button>
-        </form>
-    )
-}
 
 export function Header({
     dark,
     onTheme,
-    usage,
-    dialog,
-    onDialog,
-    onUnlock,
+    adbPath,
 }: {
     dark: boolean
     onTheme: () => void
-    usage: Usage
-    dialog: DialogName
-    onDialog: (dialog: DialogName) => void
-    onUnlock: () => void
+    adbPath: string | null
 }) {
-    const remaining = Math.max(0, usage.limit - usage.used)
     const theme = dark ? "切换到浅色模式" : "切换到深色模式"
     return (
         <header className="topbar">
@@ -93,75 +42,44 @@ export function Header({
                     </span>
                     阿超钓鱼助手
                 </div>
-                <Button variant="ghost" size="sm" className="usage" onClick={() => onDialog("license")}>
-                    <ShieldCheck />
-                    {usage.unlocked ? (
-                        "已解锁"
-                    ) : (
-                        <>
-                            授权剩余 <b>{remaining}</b> / {usage.limit} 次
-                        </>
-                    )}
-                    <ChevronRight className="size-3.5" />
-                </Button>
-                <div className="divider" />
-                <Button
-                    variant="ghost"
-                    size="icon"
-                    aria-label="使用说明"
-                    title="使用说明"
-                    onClick={() => onDialog("help")}
-                >
-                    <CircleHelp className="size-[19px]" />
-                </Button>
+                <Dialog>
+                    <DialogTrigger asChild>
+                        <Button variant="ghost" size="icon" aria-label="使用说明" title="使用说明">
+                            <CircleHelp className="size-[19px]" />
+                        </Button>
+                    </DialogTrigger>
+                    <DialogContent className="max-h-[90vh] overflow-y-auto">
+                        <DialogHeader>
+                            <DialogTitle>使用说明</DialogTitle>
+                            <DialogDescription>启动前请确认模拟器分辨率和游戏画面。</DialogDescription>
+                        </DialogHeader>
+                        <div className="grid min-w-0 gap-1.5 rounded-lg bg-muted p-3 text-sm">
+                            <strong className="font-medium">MuMu ADB 路径</strong>
+                            {adbPath ? (
+                                <code className="select-all break-all text-xs leading-5">{adbPath}</code>
+                            ) : (
+                                <p className="text-muted-foreground">
+                                    暂未找到。打开 MuMu 后点击「开始钓鱼」，助手会重新检测。
+                                </p>
+                            )}
+                        </div>
+                        <ol className="grid list-decimal gap-3 pl-5 text-sm leading-6">
+                            <li>打开 MuMu 模拟器，设置为 1600 × 900 横屏，保持游戏在前台的钓鱼界面。</li>
+                            <li>
+                                设置 1 到 999
+                                轮目标，点击「开始钓鱼」。首次连接需要几秒钟，连接过程可随时停止。
+                            </li>
+                            <li>
+                                更换鱼竿时，可在「时序」中调整开局长按收线时长。保存参数后，下次开始时生效。
+                            </li>
+                            <li>启动和关闭窗口时自动保存有效更改。编辑配置文件后请重新打开助手。</li>
+                        </ol>
+                    </DialogContent>
+                </Dialog>
                 <Button variant="ghost" size="icon" aria-label={theme} title={theme} onClick={onTheme}>
                     {dark ? <Sun className="size-[19px]" /> : <Moon className="size-[19px]" />}
                 </Button>
             </div>
-            <Dialog
-                open={dialog !== null}
-                onOpenChange={(open) => {
-                    if (!open) onDialog(null)
-                }}
-            >
-                <DialogContent>
-                    {dialog === "help" ? (
-                        <>
-                            <DialogHeader>
-                                <DialogTitle>使用说明</DialogTitle>
-                                <DialogDescription>
-                                    启动前请确认模拟器分辨率和游戏画面。
-                                </DialogDescription>
-                            </DialogHeader>
-                            <ol className="grid list-decimal gap-3 pl-5 text-sm leading-6">
-                                <li>
-                                    打开 MuMu 模拟器，设置为 1600 × 900 横屏，保持游戏在前台的钓鱼界面。
-                                </li>
-                                <li>
-                                    设置 1 到 999
-                                    轮目标，点击「开始钓鱼」。首次连接需要几秒钟，连接过程可随时停止。
-                                </li>
-                                <li>
-                                    更换鱼竿时，可在「时序」中调整开局长按收线时长。保存参数后，下次开始时生效。
-                                </li>
-                                <li>启动和关闭窗口时自动保存有效更改。编辑配置文件后请重新打开助手。</li>
-                            </ol>
-                        </>
-                    ) : (
-                        <>
-                            <DialogHeader>
-                                <DialogTitle>使用授权</DialogTitle>
-                                <DialogDescription>
-                                    {usage.unlocked
-                                        ? `已解锁，累计使用 ${usage.used} 次。`
-                                        : `已使用 ${usage.used} 次，剩余 ${remaining} 次。输入解锁码可解除次数限制。`}
-                                </DialogDescription>
-                            </DialogHeader>
-                            <LicenseForm usage={usage} onSuccess={onUnlock} />
-                        </>
-                    )}
-                </DialogContent>
-            </Dialog>
         </header>
     )
 }

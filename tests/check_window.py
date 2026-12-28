@@ -46,6 +46,20 @@ def check_window(config_file):
             until(lambda: js("document.querySelectorAll('[role=tab]').length") == 7)
             assert js("document.querySelector('h1').textContent") == "钓鱼控制台"
             print("WebView2 页面已加载", js("[innerWidth,innerHeight,document.documentElement.scrollHeight]"))
+            assert js("Array.from(document.querySelectorAll('.topbar button'), b => b.ariaLabel)") == [
+                "使用说明", "切换到深色模式",
+            ]
+            js("""document.querySelector('[aria-label="切换到深色模式"]').click()""")
+            until(lambda: js("document.documentElement.classList.contains('dark')"))
+            js("""document.querySelector('[aria-label="切换到浅色模式"]').click()""")
+            until(lambda: js("!document.documentElement.classList.contains('dark')"))
+            print("顶部按钮和主题切换已验证")
+            js("""document.querySelector('[aria-label="使用说明"]').click()""")
+            until(lambda: js("!!document.querySelector('[role=dialog] code')"))
+            assert js("document.querySelector('[role=dialog] code').textContent") == str(config_file.with_name("adb.exe"))
+            js("""document.querySelector('[data-slot="dialog-close"]').click()""")
+            until(lambda: js("!document.querySelector('[role=dialog]')"))
+            print("ADB 路径显示已验证")
             change_hold(2510)
             js("""document.querySelector('.params .panel-footer [data-variant="default"]').click()""")
             until(lambda: window.state.get("draft") is None)
@@ -76,15 +90,17 @@ def check_window(config_file):
     with (
         patch.object(webview, "create_window", side_effect=lambda *a, **kw: create(*a, **kw, hidden=True)),
         patch.object(webview, "start", side_effect=lambda **kw: start(exercise, **kw)),
+        patch.object(app, "find_adb", return_value=str(config_file.with_name("adb.exe"))),
         patch.object(app, "FishingBot", VirtualBot),
         patch.object(app, "config_path", return_value=str(config_file)),
-        patch.object(app.license, "_path", return_value=config_file.with_name("license.json")),
     ):
         app.main()
 
     if failures:
         raise failures[0]
     assert json.loads(config_file.read_text())["timing"]["hold_ms"] == 2740
+    assert json.loads(config_file.read_text())["adb_path"] == str(config_file.with_name("adb.exe"))
+    assert list(config_file.parent.iterdir()) == [config_file]
     print("关闭窗口自动保存已验证")
 
 

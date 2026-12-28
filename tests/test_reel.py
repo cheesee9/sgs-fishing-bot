@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bot
@@ -51,9 +51,9 @@ class Replay:
     def request_frame(self):
         self.requests += 1
         if self.after_release:
-            fill, delay = self.after_release
+            fill, delay, screen = self.after_release
             released = self.now - 100 + .002
-            self.frames.append((released, fill, "reel", delay))
+            self.frames.append((released, fill, screen, delay))
             if self.next_frame:
                 offset, fill, screen = self.next_frame
                 self.frames.append((released + offset, fill, screen, delay))
@@ -72,9 +72,9 @@ class Replay:
             feedback = next(self.feedback, None)
             self.after_release = None
             if feedback:
-                overhead, fill, delay = feedback
+                overhead, fill, delay, *screen = feedback
                 self.advance(overhead)
-                self.after_release = fill, delay
+                self.after_release = fill, delay, screen[0] if screen else "reel"
 
     @property
     def holds(self):
@@ -82,6 +82,39 @@ class Replay:
 
 
 class ReelTests(unittest.TestCase):
+    def test_opening_frame_enters_controller_with_original_timestamp(self):
+        fb = bot.FishingBot.__new__(bot.FishingBot)
+        fb.t = bot.default_config()["timing"]
+        fb.log = fb.cast = fb.tap = fb.hold = lambda *args: None
+        fb.is_idle = lambda img: False
+        fb.wait_settle = lambda start: True
+        clock = SimpleNamespace(now=100., sleep=lambda delay: None)
+        clock.perf_counter = lambda: clock.now
+        images = iter(["cast", "lift", "reel"])
+
+        def shot():
+            clock.now += .5
+            return next(images)
+
+        fb.shot = shot
+        fb._maintain_reel = Mock()
+        with patch.multiple(bot, time=clock, cream_ratio=lambda img: 0,
+                            bar_state=lambda img: 819), patch.object(bot, "VisionWorker"):
+            fb.one_cycle()
+        vision, = fb._maintain_reel.call_args.args
+        self.assertEqual(vision.latest, (819, "reel", 101.))
+
+    def test_deep_low_uses_headroom_but_stops_after_recovery(self):
+        run = Replay([(0, 819, "reel", .51)], 4, LOW_FILL=980, HIGH_FILL=1050,
+                     feedback=[(.24, 986, .59)])
+        self.assertEqual([ms for _, ms in run.holds], [600], run.logs)
+        for limits in ({"SAFE_MAX": 1050}, {"HIGH_FILL": 1020}, {"LOW_FILL": 960}):
+            with self.subTest(limits=limits):
+                config = dict(LOW_FILL=980, HIGH_FILL=1050)
+                config.update(limits)
+                run = Replay([(0, 819, "reel", .51)], 4, **config)
+                self.assertEqual([ms for _, ms in run.holds], [350], run.logs)
+
     def test_deep_low_after_a_gap(self):
         run = Replay([(0, 998, "reel", .2), (22, 553, "reel", .2),
                       (24, 547, "reel", .2), (26, 976, "reel", .2)], 28)
@@ -208,6 +241,83 @@ class ReelTests(unittest.TestCase):
         run = Replay([(0, 928, "reel", .2), (.65, 920, "reel", .2)], 2)
         self.assertFalse(run.holds)
         self.assertEqual({kind for kind, _, _ in run.actions}, {"swing", "tap", "swipe"})
+
+    def test_obscured_button_during_confirmed_recovery(self):
+        # 日志：930 长按 400ms，按键共耗时 0.64s，松开后 0.59s 复测 917。
+        # 这张新图本身就是第二次低压，不能再等下一帧跌到 843。
+        run = Replay([(0, 865, "reel", .25)], 5, LOW_FILL=980, HIGH_FILL=1050,
+                     feedback=[(.19, 930, .51), (.24, 917, .59, "other"),
+                               (.20, 990, .52)])
+        self.assertEqual(len(run.holds), 3, run.logs)
+        _, (start, ms), (follow_up, duration) = run.holds
+        self.assertEqual(ms, 400)
+        self.assertLess(follow_up - start - .64, .75)
+        self.assertLessEqual(917 + duration * .22, 1020)
+        self.assertFalse(any(start < at < follow_up and kind in ("tap", "swipe")
+                             for kind, at, _ in run.actions))
+
+    def test_recheck_confirmation_expires(self):
+        for fill, screen, delay in [(917, "qte", .59), (917, "end", .59),
+                                    (917, "other", 1.1), (None, "other", .5),
+                                    (1000, "other", .5)]:
+            with self.subTest(fill=fill, screen=screen, delay=delay):
+                run = Replay([(0, 865, "reel", .22)], 4, LOW_FILL=980, HIGH_FILL=1050,
+                             feedback=[(.20, fill, delay, screen)])
+                self.assertEqual(len(run.holds), 1, run.logs)
+
+    def test_slow_rechecks_do_not_repeat_an_ineffective_hold(self):
+        # 模拟读图和按键开销正好抵消 450ms 的涨幅。先确认连续停滞，
+        # 再适当延长，读数恢复后立即退出。
+        run = Replay([(0, 819, "reel", .51)], 8, LOW_FILL=980, HIGH_FILL=1050,
+                     feedback=[(.2, 915, .59), (.2, 914, .59), (.2, 914, .59),
+                               (.2, 989, .59)])
+        durations = [ms for _, ms in run.holds]
+        self.assertEqual(durations[:3], [600, 450, 450], run.logs)
+        self.assertEqual(len(durations), 4, run.logs)
+        self.assertGreater(durations[-1], durations[-2])
+        self.assertLessEqual(914 + durations[-1] * .22, 1040)
+
+    def test_fast_rechecks_do_not_extrapolate_extra_decay(self):
+        run = Replay([(0, 819, "reel", .51)], 8, LOW_FILL=980, HIGH_FILL=1050,
+                     feedback=[(.2, 915, .15), (.2, 914, .15), (.2, 914, .15),
+                               (.2, 989, .15)])
+        self.assertEqual([ms for _, ms in run.holds], [600, 300, 300, 300], run.logs)
+
+    def test_short_recovery_near_target_does_not_cost_another_slow_frame(self):
+        # 948 的续压只有 300ms，涨幅约 66px，比 0.59s 复测等待的损失还小。
+        for swipe in (True, False):
+            with self.subTest(swipe=swipe):
+                run = Replay([(0, 819, "reel", .51)], 4, LOW_FILL=980, HIGH_FILL=1050,
+                             feedback=[(.2, 948, .59)], next_frame=(.65, 986, "reel"),
+                             SWIPE_ENABLED=swipe)
+                self.assertEqual([ms for _, ms in run.holds], [600], run.logs)
+                ready = run.holds[0][0] + .6 + .2 + .59
+                resume = next(t for k, t, _ in run.actions if k in ("tap", "swipe") and t >= ready)
+                self.assertLess(resume - ready, .035)
+
+    def test_intervene_before_falling_through_recovery_threshold(self):
+        for levels in ((1000, 930), (969, 925), (942, 935, 933)):
+            with self.subTest(levels=levels):
+                frames = [(.65 * i, fill, "reel", .48) for i, fill in enumerate(levels)]
+                run = Replay(frames, 4, LOW_FILL=980, HIGH_FILL=1050,
+                             feedback=[(.21, 991, .5)])
+                self.assertEqual(len(run.holds), 1, run.logs)
+                at, ms = run.holds[0]
+                self.assertGreaterEqual(at, frames[-1][0] + .48)
+                self.assertLess(at, frames[-1][0] + .48 + .2)
+                self.assertTrue(200 <= ms <= 350)
+                self.assertLessEqual(levels[-1] + ms * .22, 990)
+
+    def test_early_intervention_requires_continuous_valid_readings_and_headroom(self):
+        for series in (((0, 1000, "reel"), (2.5, 930, "reel")),
+                       ((0, 1000, "reel"), (.65, 930, "other")),
+                       ((0, 1000, "reel"), (.65, 960, "reel")),
+                       ((0, 1000, "reel"), (.65, None, "other"), (1.3, 930, "reel")),
+                       ((0, 1000, "reel"), (.65, 900, "qte"), (1.3, 930, "reel")),
+                       ((0, 925, "reel"), (.65, 930, "reel"), (1.3, 935, "reel"))):
+            with self.subTest(series=series):
+                run = Replay([(*frame, .2) for frame in series], 4, LOW_FILL=980, HIGH_FILL=1050)
+                self.assertFalse(run.holds, run.logs)
 
 
 if __name__ == "__main__":

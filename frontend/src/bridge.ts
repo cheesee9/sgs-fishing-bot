@@ -1,7 +1,6 @@
 export type FieldValue = number | string | boolean | (string | number)[]
 export type Config = Record<string, Record<string, FieldValue>>
 export type Group = [string, string, [string, string, string][]]
-export type Usage = { used: number; limit: number; unlocked: boolean }
 export type LogLine = [string, string]
 
 export const phases = {
@@ -15,12 +14,12 @@ export const phases = {
 }
 
 export type Status = {
+    adbPath: string | null
     phase: keyof typeof phases
     target: number
     cycles: number
     actions: number
     seconds: number
-    usage: Usage
     messages: LogLine[]
 }
 
@@ -38,7 +37,6 @@ interface DesktopApi {
     initialize(): Promise<InitialData>
     poll(): Promise<Status>
     open_config(): Promise<Result>
-    unlock(code: string): Promise<Result>
     save(config: Config): Promise<Result>
     start(cycles: number, config: Config): Promise<Result>
     stop(): Promise<Result>
